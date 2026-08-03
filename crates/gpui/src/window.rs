@@ -1,5 +1,5 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
-use crate::Inspector;
+use crate::{Inspector, InspectorPresentation};
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
@@ -1080,6 +1080,8 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_presentation: InspectorPresentation,
     pub(crate) a11y: A11y,
 }
 
@@ -1786,6 +1788,8 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_presentation: InspectorPresentation::default(),
             a11y: A11y::new(
                 a11y_active_flag,
                 accessibility_force_disabled,
@@ -2887,7 +2891,9 @@ impl Window {
         let root_size = {
             #[cfg(any(feature = "inspector", debug_assertions))]
             {
-                if self.inspector.is_some() {
+                if self.inspector.is_some()
+                    && self.inspector_presentation == InspectorPresentation::Docked
+                {
                     let mut size = self.viewport_size;
                     size.width = (size.width - _inspector_width).max(px(0.0));
                     size
@@ -6010,14 +6016,57 @@ impl Window {
         }
     }
 
+    /// Opens the inspector and selects its presentation.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn open_inspector(&mut self, presentation: InspectorPresentation, cx: &mut App) {
+        self.inspector_presentation = presentation;
+        if self.inspector.is_none() {
+            self.inspector = Some(cx.new(|_| Inspector::new()));
+        }
+        self.refresh();
+    }
+
+    /// Changes the inspector presentation without replacing the inspector entity.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn set_inspector_presentation(
+        &mut self,
+        presentation: InspectorPresentation,
+        _cx: &mut App,
+    ) {
+        if self.inspector_presentation != presentation {
+            self.inspector_presentation = presentation;
+            self.refresh();
+        }
+    }
+
+    /// Starts picking while keeping the inspector entity active.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn start_inspector_picking(&mut self, cx: &mut App) {
+        if self.inspector.is_none() {
+            self.open_inspector(InspectorPresentation::Docked, cx);
+        }
+        if let Some(inspector) = self.inspector.clone() {
+            inspector.update(cx, |inspector, _cx| inspector.start_picking());
+            self.refresh();
+        }
+    }
+
+    /// Closes the inspector entity and releases its selected-element state.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn close_inspector(&mut self, _cx: &mut App) {
+        self.inspector = None;
+        self.inspector_presentation = InspectorPresentation::default();
+        self.refresh();
+    }
+
     /// Toggles the inspector mode on this window.
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub fn toggle_inspector(&mut self, cx: &mut App) {
-        self.inspector = match self.inspector {
-            None => Some(cx.new(|_| Inspector::new())),
-            Some(_) => None,
-        };
-        self.refresh();
+        if self.inspector.is_some() {
+            self.close_inspector(cx);
+        } else {
+            self.open_inspector(InspectorPresentation::Docked, cx);
+        }
     }
 
     /// Returns true if the window is in inspector mode.
@@ -6074,9 +6123,19 @@ impl Window {
     fn prepaint_inspector(&mut self, inspector_width: Pixels, cx: &mut App) -> Option<AnyElement> {
         if let Some(inspector) = self.inspector.take() {
             let mut inspector_element = AnyView::from(inspector.clone()).into_any_element();
+            let (origin, size) = match self.inspector_presentation {
+                InspectorPresentation::Docked => (
+                    point(self.viewport_size.width - inspector_width, px(0.0)),
+                    size(inspector_width, self.viewport_size.height),
+                ),
+                InspectorPresentation::External => (
+                    point(self.viewport_size.width, px(0.0)),
+                    size(px(0.0), px(0.0)),
+                ),
+            };
             inspector_element.prepaint_as_root(
-                point(self.viewport_size.width - inspector_width, px(0.0)),
-                size(inspector_width, self.viewport_size.height).into(),
+                origin,
+                size.into(),
                 self,
                 cx,
             );
@@ -6723,10 +6782,10 @@ pub fn outline(
 mod tests {
     use crate::{
         AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Pixels, Render, Styled as _, TestAppContext, Window, canvas, div, px,
-        size,
+        InspectorElementId, InspectorElementPath, InspectorPresentation, ParentElement as _, Pixels,
+        Render, Styled as _, TestAppContext, Window, canvas, div, px, rems, size,
     };
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::Cell, panic::Location, rc::Rc};
 
     struct RootView {
         explicit_size: bool,
@@ -6771,6 +6830,88 @@ mod tests {
             .unwrap();
 
         assert_eq!(child_bounds.get().size, viewport_size);
+    }
+
+    #[test]
+    fn external_inspector_keeps_root_width_and_runs_renderer() {
+        let mut cx = TestAppContext::single();
+        let child_bounds = Rc::new(Cell::new(Bounds::default()));
+        let renderer_calls = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let child_bounds = child_bounds.clone();
+            move |_, _| RootView {
+                explicit_size: false,
+                child_bounds,
+            }
+        });
+
+        let (viewport_size, rem_size) = cx
+            .update_window(window.into(), |_, window, cx| {
+                let renderer_calls_for_renderer = renderer_calls.clone();
+                cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                    renderer_calls_for_renderer.set(renderer_calls_for_renderer.get() + 1);
+                    div().size_0().into_any_element()
+                }));
+
+                let viewport_size = window.viewport_size();
+                let rem_size = window.rem_size();
+                window.open_inspector(InspectorPresentation::Docked, cx);
+                window.draw(cx).clear();
+                let docked_size = child_bounds.get().size;
+                let docked_renderer_calls = renderer_calls.get();
+
+                window.set_inspector_presentation(InspectorPresentation::External, cx);
+                window.draw(cx).clear();
+
+                assert_eq!(docked_size.width, viewport_size.width - rems(30.).to_pixels(rem_size));
+                assert_eq!(child_bounds.get().size, viewport_size);
+                assert!(renderer_calls.get() > docked_renderer_calls);
+                assert!(docked_renderer_calls > 0);
+                (viewport_size, rem_size)
+            })
+            .unwrap();
+
+        assert!(viewport_size.width > rems(30.).to_pixels(rem_size));
+    }
+
+    #[test]
+    fn presentation_changes_preserve_picking_and_selection() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RootView {
+            explicit_size: false,
+            child_bounds: Rc::new(Cell::new(Bounds::default())),
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.open_inspector(InspectorPresentation::Docked, cx);
+            window.start_inspector_picking(cx);
+            assert!(window.is_inspector_picking(cx));
+
+            let selected_id = InspectorElementId {
+                path: Rc::new(InspectorElementPath {
+                    global_id: Default::default(),
+                    source_location: Location::caller(),
+                }),
+                instance_id: 0,
+            };
+            let inspector = window.inspector.clone().unwrap();
+            inspector.update(cx, |inspector, _cx| {
+                inspector.set_active_element_id(selected_id.clone(), window);
+            });
+
+            window.set_inspector_presentation(InspectorPresentation::External, cx);
+
+            assert_eq!(window.inspector_presentation, InspectorPresentation::External);
+            assert!(window.is_inspector_picking(cx));
+            assert_eq!(
+                window
+                    .inspector
+                    .as_ref()
+                    .and_then(|inspector| inspector.read(cx).active_element_id()),
+                Some(&selected_id)
+            );
+        })
+        .unwrap();
     }
 
     #[test]

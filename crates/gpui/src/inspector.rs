@@ -18,6 +18,17 @@ impl Into<InspectorElementId> for &InspectorElementId {
 #[cfg(any(feature = "inspector", debug_assertions))]
 pub use conditional::*;
 
+/// Controls where the inspector element is presented.
+#[cfg(any(feature = "inspector", debug_assertions))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InspectorPresentation {
+    /// Reserve the inspector dock width in the source window.
+    #[default]
+    Docked,
+    /// Keep the inspector entity active without reserving source-window width.
+    External,
+}
+
 #[cfg(any(feature = "inspector", debug_assertions))]
 mod conditional {
     use super::*;
