@@ -1,5 +1,5 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
-use crate::Inspector;
+use crate::{Inspector, InspectorPresentation};
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
@@ -12,7 +12,7 @@ use crate::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, BackdropBlur, ScaledPixels, Scene, Shadow, SharedString, Size,
     StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
@@ -756,6 +756,28 @@ impl HitboxId {
     }
 }
 
+/// A scoped vertical edge fade (see [`Window::with_edge_fade`]): primitives
+/// painted inside the scope get their opacity multiplied by a ramp that runs
+/// from 0 at an active edge of `bounds` to 1 a `band` further in. Built for
+/// scroll-edge fades over translucent/blurred window backgrounds, where a
+/// backdrop-colored gradient overlay cannot exist (there is no paintable
+/// color equal to "what is behind the window").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeFade {
+    /// The faded region, in window coordinates.
+    pub bounds: Bounds<Pixels>,
+    /// Ramp height inside each active edge.
+    pub band: Pixels,
+    /// Fade primitives approaching the region's top edge.
+    pub top: bool,
+    /// Fade primitives approaching the region's bottom edge.
+    pub bottom: bool,
+    /// Fade primitives approaching the region's left edge.
+    pub left: bool,
+    /// Fade primitives approaching the region's right edge.
+    pub right: bool,
+}
+
 /// A rectangular region that potentially blocks hitboxes inserted prior.
 /// See [Window::insert_hitbox] for more details.
 #[derive(Clone, Debug, Deref)]
@@ -1093,6 +1115,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    pub(crate) edge_fade: Option<EdgeFade>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -1141,6 +1164,8 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_presentation: InspectorPresentation,
     pub(crate) a11y: A11y,
 }
 
@@ -1834,6 +1859,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            edge_fade: None,
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -1875,6 +1901,8 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_presentation: InspectorPresentation::default(),
             a11y: A11y::new(
                 a11y_active_flag,
                 accessibility_force_disabled,
@@ -2978,7 +3006,9 @@ impl Window {
         let root_size = {
             #[cfg(any(feature = "inspector", debug_assertions))]
             {
-                if self.inspector.is_some() {
+                if self.inspector.is_some()
+                    && self.inspector_presentation == InspectorPresentation::Docked
+                {
                     let mut size = self.viewport_size;
                     size.width = (size.width - _inspector_width).max(px(0.0));
                     size
@@ -3502,6 +3532,30 @@ impl Window {
         result
     }
 
+    /// Executes the provided function with a vertical [`EdgeFade`] applied:
+    /// every primitive painted inside is additionally faded by its vertical
+    /// position — full alpha in the region's body, ramping to zero across
+    /// `fade.band` at each active edge. Granularity is per-primitive (each
+    /// quad/glyph/sprite takes the ramp value at its own position), which
+    /// reads as a smooth gradient for text and small marks.
+    pub fn with_edge_fade<R>(
+        &mut self,
+        fade: Option<EdgeFade>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(fade) = fade else {
+            return f(self);
+        };
+        if !(fade.top || fade.bottom || fade.left || fade.right) {
+            return f(self);
+        }
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let previous = self.edge_fade.replace(fade);
+        let result = f(self);
+        self.edge_fade = previous;
+        result
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -3599,6 +3653,144 @@ impl Window {
     pub(crate) fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
+    }
+
+    /// The element opacity at a position (window coords): the scoped uniform
+    /// opacity times the [`EdgeFade`] ramp evaluated at `center`.
+    #[inline]
+    pub(crate) fn element_opacity_at(&self, center: Point<Pixels>) -> f32 {
+        let opacity = self.element_opacity();
+        let Some(fade) = &self.edge_fade else {
+            return opacity;
+        };
+        let band = fade.band.0.max(1.0);
+        let mut ramp: f32 = 1.0;
+        if fade.top {
+            ramp = ramp.min(((center.y.0 - fade.bounds.top().0) / band).clamp(0.0, 1.0));
+        }
+        if fade.bottom {
+            ramp = ramp.min(((fade.bounds.bottom().0 - center.y.0) / band).clamp(0.0, 1.0));
+        }
+        if fade.left {
+            ramp = ramp.min(((center.x.0 - fade.bounds.left().0) / band).clamp(0.0, 1.0));
+        }
+        if fade.right {
+            ramp = ramp.min(((fade.bounds.right().0 - center.x.0) / band).clamp(0.0, 1.0));
+        }
+        opacity * ramp
+    }
+
+    /// The element opacity for a primitive covering `bounds`: the scoped
+    /// uniform opacity times the [`EdgeFade`] ramp at the bounds' NEAREST
+    /// point to each active edge. Conservative on purpose — a sprite reaches
+    /// zero exactly as its leading edge touches the region boundary, so the
+    /// clip can never slice a visible glyph (center sampling left dim-but-
+    /// sliced glyphs at the edge).
+    #[inline]
+    pub(crate) fn element_opacity_for_bounds(&self, bounds: &Bounds<Pixels>) -> f32 {
+        let opacity = self.element_opacity();
+        let Some(fade) = &self.edge_fade else {
+            return opacity;
+        };
+        let band = fade.band.0.max(1.0);
+        let mut ramp: f32 = 1.0;
+        if fade.top {
+            ramp = ramp.min(((bounds.top().0 - fade.bounds.top().0) / band).clamp(0.0, 1.0));
+        }
+        if fade.bottom {
+            ramp = ramp
+                .min(((fade.bounds.bottom().0 - bounds.bottom().0) / band).clamp(0.0, 1.0));
+        }
+        if fade.left {
+            ramp = ramp.min(((bounds.left().0 - fade.bounds.left().0) / band).clamp(0.0, 1.0));
+        }
+        if fade.right {
+            ramp = ramp.min(((fade.bounds.right().0 - bounds.right().0) / band).clamp(0.0, 1.0));
+        }
+        opacity * ramp
+    }
+
+    /// Per-pixel [`EdgeFade`] for quads: a SOLID background on a quad that
+    /// crosses an active fade ramp is rewritten as a linear gradient whose
+    /// stops sit AT the band boundary in quad space (the shader clamps `t`
+    /// outside the stop range), so the piecewise ramp renders exactly and the
+    /// GPU interpolates per pixel — uniform per-primitive alpha visibly
+    /// popped/clipped on anything wider than the band (tab washes, row
+    /// selections). `None` = no rewrite applies; callers fall back to the
+    /// center-point alpha.
+    fn quad_fade_gradient(
+        &self,
+        bounds: Bounds<Pixels>,
+        background: &Background,
+    ) -> Option<Background> {
+        let fade = self.edge_fade.as_ref()?;
+        if background.tag != crate::color::BackgroundTag::Solid {
+            return None;
+        }
+        let horizontal = fade.left || fade.right;
+        let vertical = fade.top || fade.bottom;
+        if horizontal == vertical {
+            return None;
+        }
+        let band = fade.band.0.max(1.0);
+        let (lo, hi, edge_lo, edge_hi, fade_lo, fade_hi, angle) = if horizontal {
+            (
+                bounds.left().0,
+                bounds.right().0,
+                fade.bounds.left().0,
+                fade.bounds.right().0,
+                fade.left,
+                fade.right,
+                90.0,
+            )
+        } else {
+            (
+                bounds.top().0,
+                bounds.bottom().0,
+                fade.bounds.top().0,
+                fade.bounds.bottom().0,
+                fade.top,
+                fade.bottom,
+                180.0,
+            )
+        };
+        let extent = (hi - lo).max(1.0);
+        let in_lo_band = fade_lo && lo < edge_lo + band;
+        let in_hi_band = fade_hi && hi > edge_hi - band;
+        let base = self.element_opacity();
+        let color = background.solid;
+        // Anchor both stops INSIDE the band segment, clamped to the quad: the
+        // ramp's zero must sit at the REGION edge (v = edge), not the quad
+        // edge — anchoring at a partially-scrolled-out quad's own edge left
+        // its visible part nonzero at the clip line (user report). The shader
+        // clamps t outside the stop range, extending both plateaus exactly.
+        let (v0, v1, a0, a1) = match (in_lo_band, in_hi_band) {
+            // A quad spanning BOTH bands can't be expressed with two stops;
+            // no variation at all needs no gradient.
+            (true, true) | (false, false) => return None,
+            (true, false) => {
+                let v0 = lo.max(edge_lo);
+                let v1 = hi.min(edge_lo + band);
+                let ramp = |v: f32| ((v - edge_lo) / band).clamp(0.0, 1.0);
+                (v0, v1, ramp(v0), ramp(v1))
+            }
+            (false, true) => {
+                let v0 = lo.max(edge_hi - band);
+                let v1 = hi.min(edge_hi);
+                let ramp = |v: f32| ((edge_hi - v) / band).clamp(0.0, 1.0);
+                (v0, v1, ramp(v0), ramp(v1))
+            }
+        };
+        let p0 = (v0 - lo) / extent;
+        let p1 = (v1 - lo) / extent;
+        if (p1 - p0) < 0.001 {
+            return None;
+        }
+        Some(crate::linear_gradient(
+            angle,
+            crate::linear_color_stop(color.opacity(a0 * base), p0),
+            crate::linear_color_stop(color.opacity(a1 * base), p1),
+        ))
     }
 
     /// Obtain the current content mask. This method should only be called during element drawing.
@@ -3867,7 +4059,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&bounds);
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
@@ -3903,7 +4095,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&bounds);
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
@@ -3935,6 +4127,44 @@ impl Window {
         }
     }
 
+    /// Paint a within-window backdrop blur: everything already painted
+    /// beneath `bounds` is snapshotted and painted back gaussian-blurred
+    /// inside the rounded rect (frosted-glass popovers). macOS Metal only —
+    /// other renderers ignore it, so callers keep a translucent fill over it
+    /// and the fallback is merely unblurred. Content painted AFTER this call
+    /// composites on top of the blur.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        let content_mask = self.content_mask().scale(scale_factor);
+        // Invisible splitter primitive: forces a batch boundary at this order
+        // so the renderer can break its render pass exactly here.
+        self.next_frame.scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: bounds.scale(scale_factor),
+            corner_radii: corner_radii.scale(scale_factor),
+            content_mask,
+            color: crate::transparent_black(),
+            element_bounds: bounds.scale(scale_factor),
+            element_corner_radii: corner_radii.scale(scale_factor),
+            inset: 0,
+            pad: 0,
+        });
+        self.next_frame.scene.insert_backdrop_blur(BackdropBlur {
+            order: 0,
+            blur_radius: blur_radius.scale(scale_factor),
+            bounds: bounds.scale(scale_factor),
+            content_mask,
+            corner_radii: corner_radii.scale(scale_factor),
+        });
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// see [`fill`], [`outline`], and [`quad`] to construct this type.
@@ -3947,14 +4177,17 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_at(quad.bounds.center());
+        let background = self
+            .quad_fade_gradient(quad.bounds, &quad.background)
+            .unwrap_or_else(|| quad.background.opacity(opacity));
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
+            background,
             border_color: quad.border_color.opacity(opacity),
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
@@ -4039,7 +4272,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&path.bounds);
         path.content_mask = content_mask;
         let color: Background = color.into();
         path.color = color.opacity(opacity);
@@ -4070,7 +4303,7 @@ impl Window {
             origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
             size: size(self.snap_stroke(width), height),
         };
-        let element_opacity = self.element_opacity();
+        let element_opacity = self.element_opacity_at(origin);
 
         self.next_frame.scene.insert_primitive(Underline {
             order: 0,
@@ -4100,7 +4333,7 @@ impl Window {
             origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
             size: size(self.snap_stroke(width), self.snap_stroke(height)),
         };
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_at(origin);
 
         self.next_frame.scene.insert_primitive(Underline {
             order: 0,
@@ -4131,7 +4364,10 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
+        let element_opacity = self.element_opacity_for_bounds(&Bounds {
+            origin,
+            size: size(font_size * 0.6, font_size),
+        });
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
@@ -4264,7 +4500,10 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();
-            let opacity = self.element_opacity();
+            let opacity = self.element_opacity_for_bounds(&Bounds {
+                origin,
+                size: size(font_size * 0.6, font_size),
+            });
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
@@ -4294,7 +4533,7 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
+        let element_opacity = self.element_opacity_for_bounds(&bounds);
         let bounds = self.snap_bounds(bounds);
 
         let params = RenderSvgParams {
@@ -4359,6 +4598,7 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let fade_bounds = bounds;
         let bounds = self.snap_bounds(bounds);
         let params = RenderImageParams {
             image_id: data.id,
@@ -4379,7 +4619,7 @@ impl Window {
             .expect("Callback above only returns Some");
         let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii.scale(self.scale_factor());
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&fade_bounds);
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
@@ -5891,14 +6131,57 @@ impl Window {
         }
     }
 
+    /// Opens the inspector and selects its presentation.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn open_inspector(&mut self, presentation: InspectorPresentation, cx: &mut App) {
+        self.inspector_presentation = presentation;
+        if self.inspector.is_none() {
+            self.inspector = Some(cx.new(|_| Inspector::new()));
+        }
+        self.refresh();
+    }
+
+    /// Changes the inspector presentation without replacing the inspector entity.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn set_inspector_presentation(
+        &mut self,
+        presentation: InspectorPresentation,
+        _cx: &mut App,
+    ) {
+        if self.inspector_presentation != presentation {
+            self.inspector_presentation = presentation;
+            self.refresh();
+        }
+    }
+
+    /// Starts picking while keeping the inspector entity active.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn start_inspector_picking(&mut self, cx: &mut App) {
+        if self.inspector.is_none() {
+            self.open_inspector(InspectorPresentation::Docked, cx);
+        }
+        if let Some(inspector) = self.inspector.clone() {
+            inspector.update(cx, |inspector, _cx| inspector.start_picking());
+            self.refresh();
+        }
+    }
+
+    /// Closes the inspector entity and releases its selected-element state.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn close_inspector(&mut self, _cx: &mut App) {
+        self.inspector = None;
+        self.inspector_presentation = InspectorPresentation::default();
+        self.refresh();
+    }
+
     /// Toggles the inspector mode on this window.
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub fn toggle_inspector(&mut self, cx: &mut App) {
-        self.inspector = match self.inspector {
-            None => Some(cx.new(|_| Inspector::new())),
-            Some(_) => None,
-        };
-        self.refresh();
+        if self.inspector.is_some() {
+            self.close_inspector(cx);
+        } else {
+            self.open_inspector(InspectorPresentation::Docked, cx);
+        }
     }
 
     /// Returns true if the window is in inspector mode.
@@ -5955,9 +6238,19 @@ impl Window {
     fn prepaint_inspector(&mut self, inspector_width: Pixels, cx: &mut App) -> Option<AnyElement> {
         if let Some(inspector) = self.inspector.take() {
             let mut inspector_element = AnyView::from(inspector.clone()).into_any_element();
+            let (origin, size) = match self.inspector_presentation {
+                InspectorPresentation::Docked => (
+                    point(self.viewport_size.width - inspector_width, px(0.0)),
+                    size(inspector_width, self.viewport_size.height),
+                ),
+                InspectorPresentation::External => (
+                    point(self.viewport_size.width, px(0.0)),
+                    size(px(0.0), px(0.0)),
+                ),
+            };
             inspector_element.prepaint_as_root(
-                point(self.viewport_size.width - inspector_width, px(0.0)),
-                size(inspector_width, self.viewport_size.height).into(),
+                origin,
+                size.into(),
                 self,
                 cx,
             );
@@ -6602,12 +6895,12 @@ pub fn outline(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::Cell, panic::Location, rc::Rc};
 
     use crate::{
-        AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement, Pixels, Render, Styled, TestAppContext, Window, WindowOptions, canvas, div,
-        px, size,
+        AppContext as _, Bounds, Context, FocusHandle, InspectorElementId, InspectorElementPath,
+        InspectorPresentation, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render,
+        Styled, TestAppContext, Window, WindowOptions, canvas, div, px, rems, size,
     };
 
     struct EmptyView;
@@ -6711,6 +7004,88 @@ mod tests {
             .unwrap();
 
         assert_eq!(child_bounds.get().size, viewport_size);
+    }
+
+    #[test]
+    fn external_inspector_keeps_root_width_and_runs_renderer() {
+        let mut cx = TestAppContext::single();
+        let child_bounds = Rc::new(Cell::new(Bounds::default()));
+        let renderer_calls = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let child_bounds = child_bounds.clone();
+            move |_, _| RootView {
+                explicit_size: false,
+                child_bounds,
+            }
+        });
+
+        let (viewport_size, rem_size) = cx
+            .update_window(window.into(), |_, window, cx| {
+                let renderer_calls_for_renderer = renderer_calls.clone();
+                cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                    renderer_calls_for_renderer.set(renderer_calls_for_renderer.get() + 1);
+                    div().size_0().into_any_element()
+                }));
+
+                let viewport_size = window.viewport_size();
+                let rem_size = window.rem_size();
+                window.open_inspector(InspectorPresentation::Docked, cx);
+                window.draw(cx).clear(cx);
+                let docked_size = child_bounds.get().size;
+                let docked_renderer_calls = renderer_calls.get();
+
+                window.set_inspector_presentation(InspectorPresentation::External, cx);
+                window.draw(cx).clear(cx);
+
+                assert_eq!(docked_size.width, viewport_size.width - rems(30.).to_pixels(rem_size));
+                assert_eq!(child_bounds.get().size, viewport_size);
+                assert!(renderer_calls.get() > docked_renderer_calls);
+                assert!(docked_renderer_calls > 0);
+                (viewport_size, rem_size)
+            })
+            .unwrap();
+
+        assert!(viewport_size.width > rems(30.).to_pixels(rem_size));
+    }
+
+    #[test]
+    fn presentation_changes_preserve_picking_and_selection() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| RootView {
+            explicit_size: false,
+            child_bounds: Rc::new(Cell::new(Bounds::default())),
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.open_inspector(InspectorPresentation::Docked, cx);
+            window.start_inspector_picking(cx);
+            assert!(window.is_inspector_picking(cx));
+
+            let selected_id = InspectorElementId {
+                path: Rc::new(InspectorElementPath {
+                    global_id: Default::default(),
+                    source_location: Location::caller(),
+                }),
+                instance_id: 0,
+            };
+            let inspector = window.inspector.clone().unwrap();
+            inspector.update(cx, |inspector, _cx| {
+                inspector.set_active_element_id(selected_id.clone(), window);
+            });
+
+            window.set_inspector_presentation(InspectorPresentation::External, cx);
+
+            assert_eq!(window.inspector_presentation, InspectorPresentation::External);
+            assert!(window.is_inspector_picking(cx));
+            assert_eq!(
+                window
+                    .inspector
+                    .as_ref()
+                    .and_then(|inspector| inspector.read(cx).active_element_id()),
+                Some(&selected_id)
+            );
+        })
+        .unwrap();
     }
 
     #[test]
