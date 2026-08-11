@@ -16,6 +16,7 @@ mod asset_cache;
 mod assets;
 mod bounds_tree;
 mod color;
+mod color_space;
 /// The default colors used by GPUI.
 pub mod colors;
 mod element;
@@ -94,6 +95,7 @@ pub(crate) use arena::*;
 pub use asset_cache::*;
 pub use assets::*;
 pub use color::*;
+pub use color_space::*;
 pub use ctor::ctor;
 pub use element::*;
 pub use elements::*;
