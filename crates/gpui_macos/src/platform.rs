@@ -40,7 +40,7 @@ use objc::{
     class,
     declare::ClassDecl,
     msg_send,
-    runtime::{Class, Object, Sel},
+    runtime::{Class, Imp, Object, Protocol, Sel, class_addMethod},
     sel, sel_impl,
 };
 use parking_lot::Mutex;
@@ -64,6 +64,7 @@ use std::{
 const NSUTF8StringEncoding: NSUInteger = 4;
 
 const MAC_PLATFORM_IVAR: &str = "platform";
+const HANDLING_SEND_EVENT_IVAR: &str = "handlingSendEvent";
 static mut APP_CLASS: *const Class = ptr::null();
 static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
 
@@ -73,7 +74,42 @@ unsafe fn build_classes() {
         APP_CLASS = {
             let mut decl = ClassDecl::new("GPUIApplication", class!(NSApplication)).unwrap();
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
-            decl.register()
+            // CEF reads this state through CefAppProtocol during nested event dispatch.
+            decl.add_ivar::<BOOL>(HANDLING_SEND_EVENT_IVAR);
+            decl.add_method(
+                sel!(isHandlingSendEvent),
+                is_handling_send_event as extern "C" fn(&Object, Sel) -> BOOL,
+            );
+            decl.add_method(
+                sel!(setHandlingSendEvent:),
+                set_handling_send_event as extern "C" fn(&mut Object, Sel, BOOL),
+            );
+            // CefAppProtocol must be attached before the class is registered.
+            if let Some(protocol) = Protocol::get("CefAppProtocol") {
+                decl.add_protocol(protocol);
+            }
+            let cls = decl.register();
+
+            // ClassDecl::add_method only accepts `extern "C"` IMPs, which are nounwind
+            // and abort if an Objective-C exception leaves the frame. `sendEvent:` must
+            // rethrow after restoring handling-send-event state, so register a
+            // `extern "C-unwind"` IMP with class_addMethod after registration.
+            //
+            // On Apple targets the argument/return machine ABI for `extern "C-unwind"`
+            // matches `extern "C"` (encoding `v@:@`: void, self, _cmd, event); only the
+            // unwind metadata differs, which is required so objc_exception_throw can
+            // leave this frame without a Rust abort.
+            let send_event_imp: Imp = std::mem::transmute(
+                send_event as unsafe extern "C-unwind" fn(*mut Object, Sel, id),
+            );
+            let added = class_addMethod(
+                cls as *const Class as *mut Class,
+                sel!(sendEvent:),
+                send_event_imp,
+                c"v@:@".as_ptr(),
+            );
+            assert_eq!(added, YES, "failed to add sendEvent: IMP");
+            cls
         }
     };
     unsafe {
@@ -1230,6 +1266,111 @@ unsafe fn get_mac_platform(object: &mut Object) -> &MacPlatform {
     }
 }
 
+extern "C" fn is_handling_send_event(this: &Object, _: Sel) -> BOOL {
+    unsafe { *this.get_ivar(HANDLING_SEND_EVENT_IVAR) }
+}
+
+extern "C" fn set_handling_send_event(this: &mut Object, _: Sel, handling: BOOL) {
+    unsafe {
+        this.set_ivar(HANDLING_SEND_EVENT_IVAR, handling);
+    }
+}
+
+/// Catch Objective-C exceptions without aborting on modern Rust.
+///
+/// `objc_exception::try` runs the body through `extern "C"`, which is nounwind and
+/// aborts when an Objective-C exception crosses the frame. Use `extern "C-unwind"`
+/// so the catch handler in `objc_exception` can run and return the retained object.
+unsafe fn try_objc_exception<F, R>(body: F) -> Result<R, *mut objc_exception::Exception>
+where
+    F: FnOnce() -> R,
+{
+    use std::os::raw::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn RustObjCExceptionTryCatch(
+            try_fn: unsafe extern "C-unwind" fn(*mut c_void),
+            context: *mut c_void,
+            error: *mut *mut c_void,
+        ) -> c_int;
+    }
+
+    struct Context<F, R> {
+        body: Option<F>,
+        value: Option<R>,
+    }
+
+    unsafe extern "C-unwind" fn execute<F: FnOnce() -> R, R>(context: *mut c_void) {
+        let context = unsafe { &mut *(context as *mut Context<F, R>) };
+        let body = context
+            .body
+            .take()
+            .expect("Objective-C try closure missing");
+        context.value = Some(body());
+    }
+
+    unsafe {
+        let mut context = Context::<F, R> {
+            body: Some(body),
+            value: None,
+        };
+        let mut exception: *mut c_void = ptr::null_mut();
+        let success = RustObjCExceptionTryCatch(
+            execute::<F, R>,
+            &mut context as *mut _ as *mut c_void,
+            &mut exception,
+        );
+
+        if success == 0 {
+            Ok(context
+                .value
+                .expect("Objective-C try body did not store a value"))
+        } else {
+            Err(exception as *mut objc_exception::Exception)
+        }
+    }
+}
+
+/// Sets handling-send-event to YES, runs `body`, then restores the prior value.
+///
+/// On an Objective-C exception, restores the prior value and returns the retained
+/// exception pointer. Callers such as `sendEvent:` rethrow when needed.
+/// This is the single CEF-style helper for normal, nested, and exception paths.
+unsafe fn with_handling_send_event<F, R>(
+    this: *mut Object,
+    body: F,
+) -> Result<R, *mut objc_exception::Exception>
+where
+    F: FnOnce() -> R,
+{
+    unsafe {
+        let previous: BOOL = msg_send![this, isHandlingSendEvent];
+        let _: () = msg_send![this, setHandlingSendEvent: YES];
+
+        let result = try_objc_exception(body);
+
+        let _: () = msg_send![this, setHandlingSendEvent: previous];
+        result
+    }
+}
+
+/// `-[GPUIApplication sendEvent:]` IMP.
+///
+/// Uses raw pointers and `extern "C-unwind"` so a rethrown Objective-C exception can
+/// leave this frame. Parameter layout matches encoding `v@:@` (same machine ABI as
+/// `extern "C"` on this platform); unwind ability is why this is not registered via
+/// `ClassDecl::add_method`.
+unsafe extern "C-unwind" fn send_event(this: *mut Object, _: Sel, event: id) {
+    unsafe {
+        match with_handling_send_event(this, || {
+            let _: () = msg_send![super(&mut *this, class!(NSApplication)), sendEvent: event];
+        }) {
+            Ok(()) => {}
+            Err(exception) => objc_exception::throw(exception),
+        }
+    }
+}
+
 extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
     unsafe {
         let user_defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
@@ -1534,4 +1675,133 @@ mod security {
     pub const errSecSuccess: OSStatus = 0;
     pub const errSecUserCanceled: OSStatus = -128;
     pub const errSecItemNotFound: OSStatus = -25300;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc::runtime::{class_createInstance, object_dispose};
+
+    unsafe fn create_test_gpui_application() -> *mut Object {
+        unsafe {
+            let cls = Class::get("GPUIApplication").expect("GPUIApplication must be registered");
+            let object = class_createInstance(cls, 0);
+            assert!(!object.is_null());
+            object
+        }
+    }
+
+    unsafe fn dispose_test_gpui_application(object: *mut Object) {
+        unsafe {
+            let _ = object_dispose(object);
+        }
+    }
+
+    #[test]
+    fn gpui_application_responds_to_handling_send_event_selectors() {
+        let cls = Class::get("GPUIApplication").expect("GPUIApplication must be registered");
+        assert!(cls.instance_method(sel!(isHandlingSendEvent)).is_some());
+        assert!(cls.instance_method(sel!(setHandlingSendEvent:)).is_some());
+        assert!(cls.instance_method(sel!(sendEvent:)).is_some());
+
+        if let Some(protocol) = Protocol::get("CefAppProtocol") {
+            assert!(
+                cls.conforms_to(protocol),
+                "GPUIApplication must conform to CefAppProtocol when the protocol is loaded"
+            );
+        }
+    }
+
+    #[test]
+    fn handling_send_event_helper_restores_nested_state() {
+        unsafe {
+            let app = create_test_gpui_application();
+
+            let outer_before: BOOL = msg_send![app, isHandlingSendEvent];
+            assert_eq!(outer_before, NO);
+
+            with_handling_send_event(app, || {
+                let outer_flag: BOOL = msg_send![app, isHandlingSendEvent];
+                assert_eq!(outer_flag, YES);
+
+                with_handling_send_event(app, || {
+                    let inner_flag: BOOL = msg_send![app, isHandlingSendEvent];
+                    assert_eq!(inner_flag, YES);
+                })
+                .expect("inner handling-send-event scope must succeed");
+
+                let after_inner: BOOL = msg_send![app, isHandlingSendEvent];
+                assert_eq!(after_inner, YES);
+            })
+            .expect("outer handling-send-event scope must succeed");
+
+            let after_outer: BOOL = msg_send![app, isHandlingSendEvent];
+            assert_eq!(after_outer, NO);
+
+            dispose_test_gpui_application(app);
+        }
+    }
+
+    #[test]
+    fn handling_send_event_helper_restores_after_objc_exception() {
+        unsafe {
+            let app = create_test_gpui_application();
+            let _: () = msg_send![app, setHandlingSendEvent: YES];
+
+            let result: Result<(), *mut objc_exception::Exception> =
+                with_handling_send_event(app, || -> () {
+                    let exception: id = msg_send![class!(NSObject), new];
+                    assert!(!exception.is_null());
+                    objc_exception::throw(exception as *mut objc_exception::Exception);
+                });
+
+            let exception = result.expect_err("helper must return the thrown object");
+            assert!(!exception.is_null());
+
+            let restored: BOOL = msg_send![app, isHandlingSendEvent];
+            assert_eq!(restored, YES);
+
+            // objc_exception::try retains the caught object; release it here.
+            let _: () = msg_send![exception as id, release];
+
+            dispose_test_gpui_application(app);
+        }
+    }
+
+    #[test]
+    fn handling_send_event_rethrow_through_c_unwind_preserves_pointer() {
+        unsafe {
+            // Mirrors `send_event`: catch, then rethrow from an `extern "C-unwind"`
+            // frame so the exception can leave Rust without aborting.
+            unsafe extern "C-unwind" fn rethrow_like_send_event(
+                exception: *mut objc_exception::Exception,
+            ) {
+                unsafe {
+                    objc_exception::throw(exception);
+                }
+            }
+
+            let exception: id = msg_send![class!(NSObject), new];
+            assert!(!exception.is_null());
+            let thrown = exception as *mut objc_exception::Exception;
+
+            let outer = try_objc_exception(|| {
+                let inner = try_objc_exception(|| {
+                    objc_exception::throw(thrown);
+                });
+                let caught_inner = inner.expect_err("inner catch must retain the throw");
+                assert_eq!(caught_inner, thrown);
+                rethrow_like_send_event(caught_inner);
+            });
+
+            let caught_outer = outer.expect_err("outer catch after C-unwind rethrow");
+            assert_eq!(
+                caught_outer, thrown,
+                "rethrow through extern \"C-unwind\" must preserve the exception pointer"
+            );
+
+            // Catch path retains the object; release the retained caught pointer.
+            let _: () = msg_send![caught_outer as id, release];
+        }
+    }
 }
